@@ -3,6 +3,10 @@ package com.gongyu.eyecare
 import android.content.Context
 import android.content.Intent
 import android.app.ActivityManager
+import android.app.ActivityOptions
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -210,6 +214,204 @@ class TimerRecoveryTest {
         }
     }
 
+    @Test fun notificationActionStartsFullRestAndRepeatedTapsKeepTheDeadline() {
+        seedTimer(60_000L, 30)
+        await("compact notification has the continue-rest entry") { continueRestIntent() != null }
+        val action = continueRestIntent()!!
+        sendContinueRestAction(action)
+        await("notification opens a real full-screen rest") { store.rest() != null && realReminderVisible() }
+        val rest = store.rest()!!
+        assertTrue("manual rest starts a full 15-minute countdown",
+            rest.remaining(SystemClock.elapsedRealtime()) in 890_000L..EyeCareStore.REST_MILLIS)
+        await("rest notification counts down without a restart button") {
+            continueRestIntent() == null && store.prefs.getString("timerStatus", "") == "resting"
+        }
+        val notification = timerNotification()!!
+        assertTrue(notification.extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER))
+        assertTrue(notification.extras.getBoolean(Notification.EXTRA_CHRONOMETER_COUNT_DOWN))
+        sendContinueRestAction(action)
+        sendContinueRestAction(action)
+        instrumentation.waitForIdleSync()
+        assertEquals("rapid duplicate taps keep the same rest and deadline", rest, store.rest())
+        clickReminderExit()
+        await("exiting manual rest restores the button and usage counting") {
+            store.rest() == null && continueRestIntent() != null &&
+                store.prefs.getLong("usedMillis", 0L) >= 1_000L
+        }
+    }
+
+    @Test fun notificationActionResumesFifteenMinutesAfterEmergencyExit() {
+        seedTimer(298_000L)
+        await("automatic reminder appears") { realReminderVisible() && store.rest() != null }
+        val previousId = store.rest()!!.id
+        clickReminderExit()
+        await("emergency exit exposes the continue-rest button") {
+            store.rest() == null && continueRestIntent() != null &&
+                store.prefs.getLong("usedMillis", 0L) >= 1_000L
+        }
+        val action = continueRestIntent()!!
+        sendContinueRestAction(action)
+        await("notification returns directly to full-screen rest") {
+            store.rest() != null && realReminderVisible()
+        }
+        val resumed = store.rest()!!
+        assertNotEquals("resume creates a fresh rest session", previousId, resumed.id)
+        assertTrue("resume gives a full 15 minutes",
+            resumed.remaining(SystemClock.elapsedRealtime()) in 890_000L..EyeCareStore.REST_MILLIS)
+        if (Build.VERSION.SDK_INT >= 29 && Settings.canDrawOverlays(context)) {
+            await("notification resume restores the overlay immediately") { overlay() != null }
+        }
+        instrumentation.runOnMainSync {
+            store.prefs.edit().putLong("restEndElapsed", SystemClock.elapsedRealtime() + 1_200L)
+                .putLong("restUntil", System.currentTimeMillis() + 1_200L).commit()
+        }
+        await("resumed rest also finishes automatically and starts the next round") {
+            store.rest() == null && overlay() == null && continueRestIntent() != null &&
+                store.prefs.getString("timerStatus", "") == "counting" &&
+                store.prefs.getLong("usedMillis", 0L) >= 1_000L
+        }
+    }
+
+    @Test fun staleNotificationActionRespectsPauseAndDisabledReminders() {
+        await("compact notification entry is ready") { continueRestIntent() != null }
+        val action = continueRestIntent()!!
+        home.onActivity { store.pause("测试暂停", System.currentTimeMillis() + 60_000L) }
+        await("pause hides the continue-rest button") {
+            continueRestIntent() == null && store.prefs.getString("timerStatus", "") == "paused"
+        }
+        val pausedRevision = store.revision
+        sendContinueRestAction(action)
+        instrumentation.waitForIdleSync()
+        assertNull("old action cannot override a pause", store.rest())
+        assertEquals(pausedRevision, store.revision)
+        home.onActivity { store.setEnabled(false) }
+        await("disabled reminder removes its foreground notification") { timerNotification() == null }
+        val disabledRevision = store.revision
+        sendContinueRestAction(action)
+        instrumentation.waitForIdleSync()
+        assertFalse(store.enabled)
+        assertNull("old action cannot restart a disabled reminder", store.rest())
+        assertEquals(disabledRevision, store.revision)
+    }
+
+    private fun timerNotification(): Notification? = context.getSystemService(NotificationManager::class.java)
+        .activeNotifications.firstOrNull { it.id == 7 }?.notification
+
+    private fun continueRestIntent(): PendingIntent? = timerNotification()
+        ?.takeIf { it.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "点此继续休息 15 分钟" }
+        ?.contentIntent
+
+    private fun sendContinueRestAction(pending: PendingIntent) {
+        // SystemUI opts in on a real user tap. An app-driven test sender must
+        // make the same opt-in on Android 14+ instead of simulating a blocked
+        // background launch with the default PendingIntent.send().
+        instrumentation.runOnMainSync {
+            val options = if (Build.VERSION.SDK_INT >= 34) ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    if (Build.VERSION.SDK_INT >= 36) ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS
+                    else ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                ).toBundle() else null
+            pending.send(context, 0, null, null, null, null, options)
+        }
+    }
+
+    @Test fun compactRestEntryHasVisibleTitleAndDirectTapTarget() {
+        seedTimer(60_000L, 30)
+        await("rest entry is on the compact notification") { continueRestIntent() != null }
+        val notification = timerNotification()!!
+        assertEquals("the title itself is the visible control", "点此继续休息 15 分钟",
+            notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = context.getSystemService(NotificationManager::class.java)
+                .getNotificationChannel(notification.channelId)
+            assertEquals(NotificationManager.IMPORTANCE_DEFAULT, channel.importance)
+            assertNull("the visible entry stays quiet", channel.sound)
+            assertFalse(channel.shouldVibrate())
+        }
+        assertTrue("the expanded action row is only for settings",
+            notification.actions.all { it.title.toString() == "打开护眼设置" })
+        // HyperOS does not expose its compact card titles to AccessibilityNodeInfo.
+        // Its collapsed layout is visually checked on-device; separately exercise
+        // the card's actual contentIntent rather than the hidden action row.
+        sendContinueRestAction(notification.contentIntent)
+        await("tapping the compact card directly opens a full 15-minute rest") {
+            store.rest() != null && realReminderVisible()
+        }
+        assertTrue(store.rest()!!.remaining(SystemClock.elapsedRealtime()) in 890_000L..EyeCareStore.REST_MILLIS)
+        clickReminderExit()
+        await("exit restores the compact rest entry") { store.rest() == null && continueRestIntent() != null }
+    }
+
+    @Test fun notificationRestPreservesTenMinutesAndAccidentalExitContinuesFromThere() {
+        seedTimer(600_000L, 30)
+        await("manual rest entry is available") { continueRestIntent() != null }
+        sendContinueRestAction(continueRestIntent()!!)
+        await("manual rest starts without losing ten minutes") {
+            store.rest()?.preservedUsedMillis?.let { it >= 600_000L } == true && realReminderVisible()
+        }
+        val preserved = store.rest()!!.preservedUsedMillis!!
+        await("the displayed usage remains preserved during rest") {
+            store.prefs.getLong("usedMillis", 0L) == preserved &&
+                store.prefs.getString("timerStatus", "") == "resting"
+        }
+        Thread.sleep(1_200L)
+        assertEquals("rest time is not counted as screen use", preserved, store.prefs.getLong("usedMillis", 0L))
+        clickReminderExit()
+        await("accidental exit resumes the original ten minutes rather than zero") {
+            store.rest() == null && store.prefs.getString("timerStatus", "") == "counting" &&
+                store.prefs.getLong("usedMillis", 0L) >= preserved + 1_000L
+        }
+        assertEquals(30, store.minutes)
+    }
+
+    @Test fun completedNotificationRestClearsUsageAndStartsANewRound() {
+        seedTimer(600_000L, 30)
+        await("manual rest entry is available") { continueRestIntent() != null }
+        sendContinueRestAction(continueRestIntent()!!)
+        await("manual rest saves the existing usage") {
+            store.rest()?.preservedUsedMillis?.let { it >= 600_000L } == true
+        }
+        val id = store.rest()!!.id
+        instrumentation.runOnMainSync {
+            store.prefs.edit().putLong("restEndElapsed", SystemClock.elapsedRealtime() + 1_200L)
+                .putLong("restUntil", System.currentTimeMillis() + 1_200L).commit()
+        }
+        await("only a completed rest clears the old usage and starts a new round") {
+            store.rest() == null && overlay() == null &&
+                store.prefs.getString("timerStatus", "") == "counting" &&
+                store.prefs.getLong("usedMillis", 0L) in 1_000L..5_000L
+        }
+        assertEquals(id, store.prefs.getString("lastFinishedRestId", null))
+        assertFalse(store.prefs.contains("restSavedUsedMillis"))
+    }
+
+    @Test fun notificationRestServiceRestartPreservesUsageAndNextAutomaticReminder() {
+        seedTimer(600_000L, 30)
+        await("manual rest entry is available") { continueRestIntent() != null }
+        sendContinueRestAction(continueRestIntent()!!)
+        await("manual rest starts") { store.rest()?.preservedUsedMillis != null && realReminderVisible() }
+        val manualRest = store.rest()!!
+        stopAndWait()
+        val previousCheckpoint = store.prefs.getLong("timerCheckpoint", 0L)
+        val hasOverlay = Build.VERSION.SDK_INT >= 29 && Settings.canDrawOverlays(context)
+        home.onActivity { assertTrue(EyeCareService.ensureRunning(it)) }
+        await("service restores manual rest with its original usage") {
+            store.rest() == manualRest && store.prefs.getString("timerStatus", "") == "resting" &&
+                store.prefs.getLong("usedMillis", 0L) == manualRest.preservedUsedMillis &&
+                store.prefs.getLong("timerCheckpoint", 0L) > previousCheckpoint &&
+                realReminderVisible() && (!hasOverlay || overlay() != null)
+        }
+        clickReminderExit(requireOverlay = hasOverlay)
+        await("restored manual exit continues existing usage") {
+            store.rest() == null && store.prefs.getLong("usedMillis", 0L) >= manualRest.preservedUsedMillis!! + 1_000L
+        }
+        home.onActivity { store.prefs.edit().putInt("minutes", 5).commit() }
+        await("retained usage can still trigger the next automatic reminder") {
+            store.rest()?.let { it.id != manualRest.id && it.preservedUsedMillis == null } == true && realReminderVisible()
+        }
+        clickReminderExit()
+    }
+
     private fun seedTimer(usedMillis: Long, minutes: Int = 5) {
         ensureHome()
         home.onActivity {
@@ -323,7 +525,9 @@ class TimerRecoveryTest {
             Thread.sleep(100L)
         }
         assertTrue(description + "; status=" + store.prefs.getString("timerStatus", "") +
-            ", used=" + store.prefs.getLong("usedMillis", 0L), condition())
+            ", used=" + store.prefs.getLong("usedMillis", 0L) +
+            ", notificationTitle=" + timerNotification()?.extras?.getCharSequence(Notification.EXTRA_TITLE) +
+            ", notificationText=" + timerNotification()?.extras?.getCharSequence(Notification.EXTRA_TEXT), condition())
     }
 
     companion object {

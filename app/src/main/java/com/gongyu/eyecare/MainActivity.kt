@@ -158,13 +158,13 @@ fun EyeCareScreen() {
             Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(Color.White)) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("工作原理", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                    Text("仅在亮屏且解锁时计时。息屏不足 3 分钟保留累计时间，满 3 分钟才清零；修改提醒时间保留已用时间。休息结束或紧急退出后立即开始下一轮。", color = Color.Gray)
+                    Text("仅在亮屏且解锁时计时。息屏不足 3 分钟保留累计时间，满 3 分钟才清零；修改提醒时间保留已用时间。通知栏主动休息时保留累计时间，提前退出后接着计时，完成 15 分钟休息后才清零。", color = Color.Gray)
                 }
             }
             Button(onClick = { context.startActivity(Intent(context, ReminderActivity::class.java).putExtra(ReminderActivity.EXTRA_PREVIEW, true)) }, modifier = Modifier.fillMaxWidth()) {
                 Text("预览休息页面（不验证后台提醒）")
             }
-            Text("休息时长：15 分钟；紧急退出后重新计时。", color = Color.Gray)
+            Text("休息时长：15 分钟。处理完急事后，下拉通知栏，直接点“点此继续休息 15 分钟”即可休息，无需长按或展开。误触进入后紧急退出，会保留之前的连续使用时间并继续计时。", color = Color.Gray)
             if (!notificationsAllowed) {
                 Button(onClick = {
                     if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {

@@ -61,11 +61,16 @@ class ReminderActivity : ComponentActivity() {
         if (preview) {
             previewEnd = savedInstanceState?.getLong("previewEnd") ?: (SystemClock.elapsedRealtime() + EyeCareStore.REST_MILLIS)
         } else {
-            restId = intent.getStringExtra(EXTRA_REST_ID)
+            restId = savedInstanceState?.getString(EXTRA_REST_ID)
+                ?: if (intent.action == ACTION_CONTINUE_REST) store.startRestFromNotification()?.id
+                else intent.getStringExtra(EXTRA_REST_ID)
             if (restId == null || store.beginRest(restId!!) == null) {
                 finish()
                 return
             }
+            // Consume the manual-start action. Recreation must restore this same
+            // rest, never interpret it as another request for 15 minutes.
+            setIntent(Intent(intent).setAction(null).putExtra(EXTRA_REST_ID, restId))
             getSystemService(android.app.NotificationManager::class.java).cancel(9)
             EyeCareService.ensureRunning(this)
         }
@@ -91,7 +96,7 @@ class ReminderActivity : ComponentActivity() {
             gravity = Gravity.CENTER
         }
         messageView = TextView(this).apply {
-            text = if (preview) "预览不会清零或暂停真实计时" else "请放下手机休息\n15 分钟后自动结束并开始下一轮计时"
+            text = if (preview) "预览不会清零或暂停真实计时" else restMessage()
             textSize = 20f
             gravity = Gravity.CENTER
             setPadding(0, 32, 0, 16)
@@ -128,10 +133,12 @@ class ReminderActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(EXTRA_PREVIEW, false)) return
-        val incomingId = intent.getStringExtra(EXTRA_REST_ID) ?: return
-        if (!preview && incomingId == restId) return
+        val incomingId = if (intent.action == ACTION_CONTINUE_REST) store.startRestFromNotification()?.id
+            else intent.getStringExtra(EXTRA_REST_ID)
+        if (incomingId == null) return
+        if (!preview && incomingId == restId && !ended) return
         if (store.beginRest(incomingId) == null) return
-        setIntent(intent)
+        setIntent(Intent(intent).setAction(null).putExtra(EXTRA_REST_ID, incomingId))
         adoptRest(incomingId)
     }
 
@@ -143,7 +150,7 @@ class ReminderActivity : ComponentActivity() {
         restId = id
         ended = false
         titleView.text = "该休息一下了"
-        messageView.text = "请放下手机休息\n15 分钟后自动结束并开始下一轮计时"
+        messageView.text = restMessage()
         exitButton.text = "紧急退出"
         getSystemService(android.app.NotificationManager::class.java).cancel(9)
         EyeCareService.ensureRunning(this)
@@ -163,6 +170,10 @@ class ReminderActivity : ComponentActivity() {
         finish()
     }
 
+    private fun restMessage(): String = if (store.rest()?.preservedUsedMillis != null)
+        "请放下手机休息\n提前退出会保留连续使用时间\n完成 15 分钟休息后开始下一轮计时"
+        else "请放下手机休息\n15 分钟后自动结束并开始下一轮计时"
+
     private fun enterImmersive() {
         WindowCompat.getInsetsController(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -172,6 +183,7 @@ class ReminderActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putLong("previewEnd", previewEnd)
+        outState.putString(EXTRA_REST_ID, restId)
         super.onSaveInstanceState(outState)
     }
 
@@ -187,6 +199,7 @@ class ReminderActivity : ComponentActivity() {
     }
 
     companion object {
+        const val ACTION_CONTINUE_REST = "com.gongyu.eyecare.CONTINUE_REST"
         const val EXTRA_REST_ID = "rest_id"
         const val EXTRA_PREVIEW = "preview"
     }

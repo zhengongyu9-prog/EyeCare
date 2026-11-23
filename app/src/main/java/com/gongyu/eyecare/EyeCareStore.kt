@@ -16,7 +16,7 @@ internal class EyeCareStore(context: Context) {
     val pauseUntil: Long get() = prefs.getLong("pauseUntil", 0L)
     val minutes: Int get() = prefs.getInt("minutes", 30).coerceIn(5, 60)
 
-    data class Rest(val id: String, val endElapsed: Long) {
+    data class Rest(val id: String, val endElapsed: Long, val preservedUsedMillis: Long? = null) {
         fun remaining(now: Long) = (endElapsed - now).coerceAtLeast(0L)
     }
 
@@ -29,10 +29,12 @@ internal class EyeCareStore(context: Context) {
         } else {
             now + (wallEnd - System.currentTimeMillis()).coerceIn(0L, REST_MILLIS)
         }
-        return Rest(id, end)
+        val preservedUsage = if (prefs.getBoolean("restPreservesUsage", false))
+            prefs.getLong("restSavedUsedMillis", 0L) else null
+        return Rest(id, end, preservedUsage)
     }
 
-    fun beginRest(requestId: String): Rest? {
+    fun beginRest(requestId: String, preservedUsedMillis: Long? = null): Rest? {
         rest()?.let { return it.takeIf { current -> current.id == requestId } }
         // An old notification/restored Activity must never resurrect a finished rest.
         if (prefs.getString("pendingReminderId", null) != requestId) return null
@@ -42,18 +44,42 @@ internal class EyeCareStore(context: Context) {
             putLong("restUntil", System.currentTimeMillis() + REST_MILLIS)
             putLong("restEndElapsed", now + REST_MILLIS)
             putInt("restBoot", bootCount)
+            putBoolean("restPreservesUsage", preservedUsedMillis != null)
+            if (preservedUsedMillis != null) putLong("restSavedUsedMillis", preservedUsedMillis)
+            else remove("restSavedUsedMillis")
             remove("pendingReminderId")
-            resetUsage()
+            if (preservedUsedMillis != null) restorePreservedUsage(preservedUsedMillis, now)
+            else resetUsage()
         }
-        return Rest(requestId, now + REST_MILLIS)
+        return Rest(requestId, now + REST_MILLIS, preservedUsedMillis)
+    }
+
+    fun startRestFromNotification(): Rest? {
+        // A stale notification must respect the user's current pause/off choice.
+        if (!enabled || pauseUntil > System.currentTimeMillis()) return null
+        rest()?.let { current ->
+            if (current.remaining(SystemClock.elapsedRealtime()) > 0L) return current
+            finishRest(current.id)
+        }
+        val now = SystemClock.elapsedRealtime()
+        val snapshot = restoreTimer(now)
+        val sinceCheckpoint = now - prefs.getLong("timerCheckpoint", now)
+        // Include the sub-second interval since the last live service tick, but
+        // never treat a long unobserved service outage as screen-use time.
+        val recentUse = if (snapshot != null && prefs.getString("timerStatus", "") == "counting" &&
+            sinceCheckpoint in 0L..2_000L) sinceCheckpoint else 0L
+        return beginRest(pendingReminderId(), (snapshot?.usedMillis ?: 0L) + recentUse)
     }
 
     fun finishRest(expectedId: String): Boolean {
-        if (rest()?.id != expectedId) return false
+        val now = SystemClock.elapsedRealtime()
+        val current = rest(now)?.takeIf { it.id == expectedId } ?: return false
+        val resumeUsage = current.preservedUsedMillis?.takeIf { current.remaining(now) > 0L }
         prefs.edit {
             clearRest()
             putString("lastFinishedRestId", expectedId)
-            resetUsage()
+            if (resumeUsage != null) restorePreservedUsage(resumeUsage, now)
+            else resetUsage()
         }
         return true
     }
@@ -123,6 +149,20 @@ internal class EyeCareStore(context: Context) {
         remove("restUntil")
         remove("restEndElapsed")
         remove("restBoot")
+        remove("restPreservesUsage")
+        remove("restSavedUsedMillis")
+        remove("pendingReminderId")
+    }
+
+    private fun SharedPreferences.Editor.restorePreservedUsage(usedMillis: Long, now: Long) {
+        val nextRevision = revision + 1L
+        putLong("sessionRevision", nextRevision)
+        putLong("usedMillis", usedMillis)
+        putLong("usedSeconds", usedMillis / 1_000L)
+        putLong("inactiveSinceElapsed", -1L)
+        putLong("timerCheckpoint", now)
+        putInt("timerBoot", bootCount)
+        putLong("timerRevision", nextRevision)
         remove("pendingReminderId")
     }
 

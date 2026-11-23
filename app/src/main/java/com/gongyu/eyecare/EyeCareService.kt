@@ -154,16 +154,18 @@ class EyeCareService : Service() {
             timer.reset()
             store.restoreTimer(now)?.let { timer.restore(it, now) }
             lastAlertAt = null
+            lastOverlayAttempt = null
             getSystemService(NotificationManager::class.java).cancel(ALERT_ID)
         }
         val rest = store.rest(now)
+        if (overlayId != null && overlayId != rest?.id) dismissReminderOverlay()
         val available = !screenOff && getSystemService(PowerManager::class.java).isInteractive &&
             !getSystemService(KeyguardManager::class.java).isKeyguardLocked
         status = when {
             !store.enabled -> { timer.reset(); "disabled" }
             store.pauseUntil > System.currentTimeMillis() -> { timer.reset(); dismissReminderOverlay(); "paused" }
             rest != null -> {
-                timer.reset()
+                timer.restore(UsageTimer.Snapshot(rest.preservedUsedMillis ?: 0L, null), now)
                 if (Settings.canDrawOverlays(this) && overlayId != rest.id &&
                     lastOverlayAttempt?.let { now - it < 30_000L } != true) {
                     lastOverlayAttempt = now
@@ -188,7 +190,9 @@ class EyeCareService : Service() {
         val text = when (status) {
             "disabled" -> "护眼提醒已关闭"
             "paused" -> "护眼提醒已临时暂停"
-            "resting" -> "正在休息，结束后自动开始下一轮计时"
+            "resting" -> if (currentRest?.preservedUsedMillis != null)
+                "已保留连续使用时间；提前退出继续计时，休息完成后清零"
+                else "正在休息，结束后自动开始下一轮计时"
             "screen_off" -> "${formatUsage(used, store.minutes)}；息屏满 3 分钟后清零"
             "awaiting_reminder" -> "已到提醒时间，等待打开休息页面"
             else -> "连续使用计时，满 ${store.minutes} 分钟提醒"
@@ -295,7 +299,9 @@ class EyeCareService : Service() {
             setTextColor(Color.rgb(30, 90, 55))
         })
         root.addView(TextView(this).apply {
-            text = "请放下手机休息\n15 分钟后自动结束并开始下一轮计时"
+            text = if (store.rest()?.preservedUsedMillis != null)
+                "请放下手机休息\n提前退出会保留连续使用时间\n完成 15 分钟休息后开始下一轮计时"
+                else "请放下手机休息\n15 分钟后自动结束并开始下一轮计时"
             textSize = 20f
             gravity = Gravity.CENTER
             setPadding(0, dp(32), 0, dp(16))
@@ -373,22 +379,52 @@ class EyeCareService : Service() {
         if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager::class.java).apply {
                 createNotificationChannel(NotificationChannel("eye", "护眼后台", NotificationManager.IMPORTANCE_LOW))
+                createNotificationChannel(NotificationChannel(CONTROLS_CHANNEL, "护眼计时与休息入口", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "下拉通知栏即可看到休息入口，点击整条通知开始 15 分钟休息"
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                })
                 createNotificationChannel(NotificationChannel("eye_alert", "全屏护眼提醒", NotificationManager.IMPORTANCE_HIGH))
             }
         }
     }
 
-    private fun notification(text: String, baseElapsed: Long? = null, countDown: Boolean = false): Notification = NotificationCompat.Builder(this, "eye")
-        .setSmallIcon(android.R.drawable.ic_menu_info_details)
-        .setContentTitle("护眼提醒").setContentText(text)
-        .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-        .setOnlyAlertOnce(true).setOngoing(true)
-        .setShowWhen(baseElapsed != null).setUsesChronometer(baseElapsed != null)
-        .setChronometerCountDown(countDown)
-        .apply {
-            if (baseElapsed != null) setWhen(System.currentTimeMillis() + baseElapsed - SystemClock.elapsedRealtime())
-        }.build()
+    private fun notification(text: String, baseElapsed: Long? = null, countDown: Boolean = false): Notification {
+        val rest = store.rest()
+        val canContinueRest = store.enabled && store.pauseUntil <= System.currentTimeMillis() && rest == null
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val settingsIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
+        val restIntent = when {
+            canContinueRest -> Intent(this, ReminderActivity::class.java).setAction(ReminderActivity.ACTION_CONTINUE_REST)
+            rest != null -> Intent(this, ReminderActivity::class.java).putExtra(ReminderActivity.EXTRA_REST_ID, rest.id)
+            else -> null
+        }?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val contentIntent = if (restIntent != null) PendingIntent.getActivity(this,
+            if (canContinueRest) 15 else 16, restIntent, flags) else settingsIntent
+        return NotificationCompat.Builder(this, CONTROLS_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_menu_info_details)
+            .setContentTitle(when {
+                canContinueRest -> "点此继续休息 15 分钟"
+                rest != null -> "正在护眼休息 · 点此查看"
+                else -> "护眼提醒已暂停 · 点此设置"
+            })
+            .setContentText(text)
+            // The compact notification itself is the control. OEMs may hide
+            // addAction buttons until expansion, so the entry must be the title
+            // and content intent rather than relying on an expanded action row.
+            .setContentIntent(contentIntent)
+            .setColor(Color.rgb(40, 120, 232))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .addAction(android.R.drawable.ic_menu_preferences, "打开护眼设置", settingsIntent)
+            .setOnlyAlertOnce(true).setOngoing(true)
+            .setShowWhen(baseElapsed != null).setUsesChronometer(baseElapsed != null)
+            .setChronometerCountDown(countDown)
+            .apply {
+                if (baseElapsed != null) setWhen(System.currentTimeMillis() + baseElapsed - SystemClock.elapsedRealtime())
+            }.build()
+    }
 
     private fun deadlineIntent(): PendingIntent {
         val intent = Intent(this, EyeCareService::class.java).setAction(ACTION_TIMER_DEADLINE)
@@ -451,6 +487,7 @@ class EyeCareService : Service() {
         const val ACTION_REST_FINISHED = "com.gongyu.eyecare.REST_FINISHED"
         private const val ACTION_TIMER_DEADLINE = "com.gongyu.eyecare.TIMER_DEADLINE"
         private const val FOREGROUND_ID = 7
+        private const val CONTROLS_CHANNEL = "eye_controls"
         private const val ALERT_ID = 9
         private const val TAG = "EyeCareService"
 
