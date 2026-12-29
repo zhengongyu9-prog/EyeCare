@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
@@ -49,6 +50,7 @@ class EyeCareService : Service() {
     private var overlayRoot: View? = null
     private var overlayCountdown: TextView? = null
     private var overlayWindowManager: WindowManager? = null
+    private var receiversRegistered = false
 
     private val overlayTick = object : Runnable {
         override fun run() {
@@ -62,6 +64,7 @@ class EyeCareService : Service() {
             val seconds = (remaining + 999L) / 1_000L
             overlayCountdown?.text = "休息剩余 ${seconds / 60} 分 ${seconds % 60} 秒"
             if (remaining == 0L) {
+                store.logEvent("完成休息（悬浮窗倒计时结束）")
                 store.finishRest(id)
                 dismissReminderOverlay()
                 requestTick()
@@ -109,24 +112,54 @@ class EyeCareService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = EyeCareStore(this)
+        store.recordLastExitInfo(this)
+        store.prefs.edit()
+            .putLong("serviceCreatedAt", System.currentTimeMillis())
+            .putInt("serviceCreatedBootCount", store.bootCount)
+            .apply()
+        store.logEvent("计时服务已启动")
         val now = SystemClock.elapsedRealtime()
         observedRevision = store.revision
         cancelDeadline()
         store.restoreTimer(now)?.let { timer.restore(it, now) }
         createChannels()
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        notificationManager.cancel(RECOVERY_NOTIFICATION_ID)
         if (store.prefs.getString("pendingReminderId", null) == null && store.rest() == null) {
-            getSystemService(NotificationManager::class.java).cancel(ALERT_ID)
+            notificationManager.cancel(ALERT_ID)
         }
-        startForeground(FOREGROUND_ID, notification("护眼计时已启动"))
+        try {
+            val initialNotification = notification("护眼计时已启动")
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(FOREGROUND_ID, initialNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(FOREGROUND_ID, initialNotification)
+            }
+        } catch (error: RuntimeException) {
+            Log.e(TAG, "Foreground promotion failed", error)
+            store.recordServiceStartError(error)
+            store.logEvent("前台服务启动失败：${error.javaClass.simpleName}: ${error.message}")
+            postRecoveryNotification(this, "后台计时启动失败，点此恢复护眼提醒")
+            stopSelf()
+            return
+        }
         store.prefs.registerOnSharedPreferenceChangeListener(preferencesListener)
         ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiversRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!store.enabled) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            dismissReminderOverlay()
+            cancelDeadline()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_TIMER_DEADLINE) scheduledDeadline = null
         if (intent?.action == ACTION_REST_FINISHED) {
             intent.getStringExtra(ReminderActivity.EXTRA_REST_ID)?.let { store.finishRest(it) }
@@ -215,6 +248,7 @@ class EyeCareService : Service() {
             "resting" -> currentRest?.endElapsed
             "counting" -> now + (store.minutes * 60_000L - used).coerceAtLeast(1_000L)
             "awaiting_reminder" -> now + 30_000L
+            "screen_off" -> now + SCREEN_OFF_WATCHDOG_MILLIS
             else -> null
         })
     }
@@ -222,6 +256,7 @@ class EyeCareService : Service() {
     private fun sendReminder(id: String) {
         val intent = Intent(this, ReminderActivity::class.java)
             .putExtra(ReminderActivity.EXTRA_REST_ID, id)
+            .putExtra(ReminderActivity.EXTRA_ENTRY, "auto_reminder")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val backgroundStartMode = if (Build.VERSION.SDK_INT >= 36) {
@@ -342,9 +377,11 @@ class EyeCareService : Service() {
             overlayWindowManager = manager
             handler.removeCallbacks(overlayTick)
             handler.post(overlayTick)
+            store.logEvent("显示休息悬浮窗（到点自动提醒）")
             true
         } catch (error: RuntimeException) {
             Log.w(TAG, "Reminder overlay could not be shown", error)
+            store.logEvent("休息悬浮窗显示失败，尝试全屏页")
             // A failed window is not a completed rest. Keep its id/deadline so
             // the Activity fallback and a later window retry can still show it.
             overlayCountdown = null
@@ -354,6 +391,7 @@ class EyeCareService : Service() {
 
     private fun finishOverlayRest(id: String) {
         if (overlayId != id) return
+        store.logEvent("退出休息悬浮窗（紧急退出按钮）")
         store.finishRest(id)
         dismissReminderOverlay()
         requestTick()
@@ -394,10 +432,13 @@ class EyeCareService : Service() {
         val rest = store.rest()
         val canContinueRest = store.enabled && store.pauseUntil <= System.currentTimeMillis() && rest == null
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val settingsIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
+        val settingsIntent = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_FROM_NOTIFICATION), flags)
         val restIntent = when {
             canContinueRest -> Intent(this, ReminderActivity::class.java).setAction(ReminderActivity.ACTION_CONTINUE_REST)
-            rest != null -> Intent(this, ReminderActivity::class.java).putExtra(ReminderActivity.EXTRA_REST_ID, rest.id)
+            rest != null -> Intent(this, ReminderActivity::class.java)
+                .putExtra(ReminderActivity.EXTRA_REST_ID, rest.id)
+                .putExtra(ReminderActivity.EXTRA_ENTRY, "notification_rest")
             else -> null
         }?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val contentIntent = if (restIntent != null) PendingIntent.getActivity(this,
@@ -427,10 +468,9 @@ class EyeCareService : Service() {
     }
 
     private fun deadlineIntent(): PendingIntent {
-        val intent = Intent(this, EyeCareService::class.java).setAction(ACTION_TIMER_DEADLINE)
+        val intent = Intent(this, WatchdogReceiver::class.java).setAction(ACTION_TIMER_DEADLINE)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return if (Build.VERSION.SDK_INT >= 26) PendingIntent.getForegroundService(this, 1, intent, flags)
-        else PendingIntent.getService(this, 1, intent, flags)
+        return PendingIntent.getBroadcast(this, 1, intent, flags)
     }
 
     private fun scheduleDeadline(now: Long, deadline: Long?) {
@@ -470,45 +510,110 @@ class EyeCareService : Service() {
 
     override fun onBind(intent: Intent?) = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (store.enabled) {
+            val now = SystemClock.elapsedRealtime()
+            val target = scheduledDeadline?.takeIf { it > now + 15_000L }
+                ?.let { minOf(it, now + TASK_REMOVED_RECOVERY_MILLIS) }
+                ?: (now + TASK_REMOVED_RECOVERY_MILLIS)
+            store.logEvent("最近任务被划掉，已安排恢复检查")
+            scheduleDeadline(now, target)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         handler.removeCallbacks(tick)
         dismissReminderOverlay()
-        cancelDeadline()
+        val now = SystemClock.elapsedRealtime()
+        if (!store.enabled || scheduledDeadline?.let { it - now < 15_000L } != false) {
+            cancelDeadline()
+        }
         if (observedRevision == store.revision) {
             val finalStatus = if (store.enabled) status else "disabled"
-            store.saveTimer(timer, SystemClock.elapsedRealtime(), finalStatus)
+            store.saveTimer(timer, now, finalStatus)
         }
-        store.prefs.unregisterOnSharedPreferenceChangeListener(preferencesListener)
-        unregisterReceiver(screenReceiver)
+        if (receiversRegistered) {
+            store.prefs.unregisterOnSharedPreferenceChangeListener(preferencesListener)
+            unregisterReceiver(screenReceiver)
+            receiversRegistered = false
+        }
         super.onDestroy()
     }
 
     companion object {
         const val ACTION_REST_FINISHED = "com.gongyu.eyecare.REST_FINISHED"
-        private const val ACTION_TIMER_DEADLINE = "com.gongyu.eyecare.TIMER_DEADLINE"
+        const val ACTION_TIMER_DEADLINE = "com.gongyu.eyecare.TIMER_DEADLINE"
         private const val FOREGROUND_ID = 7
         private const val CONTROLS_CHANNEL = "eye_controls"
+        private const val ALERT_CHANNEL = "eye_alert"
         private const val ALERT_ID = 9
+        private const val RECOVERY_NOTIFICATION_ID = 11
+        private const val SCREEN_OFF_WATCHDOG_MILLIS = 15 * 60_000L
+        private const val TASK_REMOVED_RECOVERY_MILLIS = 60_000L
         private const val TAG = "EyeCareService"
 
-        fun ensureRunning(context: Context, finishedRestId: String? = null): Boolean {
+        fun ensureRunning(context: Context, finishedRestId: String? = null): Boolean =
+            ensureRunningWithError(context, finishedRestId).first
+
+        fun ensureRunningWithError(
+            context: Context,
+            finishedRestId: String? = null,
+            actionOverride: String? = null
+        ): Pair<Boolean, String?> {
             val intent = Intent(context, EyeCareService::class.java)
             if (!EyeCareStore(context).enabled) {
                 // Keep callers idempotent: stopping an already running service is
                 // safe and avoids restarting it after the user disables reminders.
                 context.stopService(intent)
-                return false
+                return false to null
             }
             if (finishedRestId != null) {
                 intent.action = ACTION_REST_FINISHED
                 intent.putExtra(ReminderActivity.EXTRA_REST_ID, finishedRestId)
+            } else if (actionOverride != null) {
+                intent.action = actionOverride
             }
             return try {
                 ContextCompat.startForegroundService(context, intent)
-                true
+                true to null
             } catch (error: RuntimeException) {
+                val message = "${error.javaClass.simpleName}: ${error.message}"
                 Log.e(TAG, "Cannot start timer service in the current app state", error)
-                false
+                EyeCareStore(context).recordServiceStartError(error)
+                false to message
+            }
+        }
+
+        fun postRecoveryNotification(context: Context, message: String) {
+            if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(
+                    NotificationChannel(ALERT_CHANNEL, "全屏护眼提醒", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val openIntent = Intent(context, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_OPEN_FROM_NOTIFICATION)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            val pending = PendingIntent.getActivity(
+                context,
+                RECOVERY_NOTIFICATION_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, ALERT_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("护眼提醒需要恢复")
+                .setContentText(message)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build()
+            try {
+                manager.notify(RECOVERY_NOTIFICATION_ID, notification)
+            } catch (error: SecurityException) {
+                Log.w(TAG, "Recovery notification permission changed", error)
             }
         }
     }

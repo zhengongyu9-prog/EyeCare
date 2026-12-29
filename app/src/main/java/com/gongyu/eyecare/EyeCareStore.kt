@@ -1,10 +1,16 @@
 package com.gongyu.eyecare
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.edit
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 /** Owns rest completion, session resets, and durable timer checkpoints. */
@@ -87,6 +93,140 @@ internal class EyeCareStore(context: Context) {
     fun pendingReminderId(): String {
         prefs.getString("pendingReminderId", null)?.let { return it }
         return UUID.randomUUID().toString().also { id -> prefs.edit { putString("pendingReminderId", id) } }
+    }
+
+    fun recordBootEvent(action: String) {
+        prefs.edit {
+            putLong("bootEventAt", System.currentTimeMillis())
+            putString("bootEventAction", action)
+            putInt("bootEventBootCount", bootCount)
+            putBoolean("bootEventEnabled", enabled)
+            remove("bootStartResult")
+            remove("bootStartError")
+        }
+    }
+
+    fun recordBootStart(started: Boolean, error: String? = null) {
+        prefs.edit {
+            putBoolean("bootStartResult", started)
+            putLong("bootStartAt", System.currentTimeMillis())
+            if (error == null) remove("bootStartError") else putString("bootStartError", error)
+        }
+    }
+
+    fun recordServiceStartError(error: Throwable) {
+        prefs.edit {
+            putString("lastStartError", "${error.javaClass.simpleName}: ${error.message}")
+            putLong("lastStartErrorAt", System.currentTimeMillis())
+        }
+    }
+
+    fun recordLastExitInfo(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return
+        val latest = try {
+            manager.getHistoricalProcessExitReasons(context.packageName, 0, 5)
+                .filter { it.reason != ApplicationExitInfo.REASON_PACKAGE_UPDATED }
+                .maxByOrNull { it.timestamp }
+        } catch (_: RuntimeException) {
+            null
+        } ?: return
+
+        val description = latest.description.orEmpty()
+        val lastLoggedAt = prefs.getLong("lastLoggedExitTimestamp", 0L)
+        if (latest.timestamp <= lastLoggedAt) return
+
+        val isForceStop = latest.reason == ApplicationExitInfo.REASON_USER_REQUESTED &&
+            (description.contains("LockScreenClean", ignoreCase = true) ||
+                description.contains("force", ignoreCase = true) ||
+                description.contains("stop ", ignoreCase = true))
+
+        prefs.edit {
+            putLong("lastLoggedExitTimestamp", latest.timestamp)
+            putInt("lastExitReason", latest.reason)
+            putString("lastExitDescription", description)
+            putBoolean("lastExitWasForceStop", isForceStop)
+        }
+        val stamp = formatTime(latest.timestamp)
+        val detail = if (description.isNotBlank()) description else reasonLabel(latest.reason)
+        logEvent(
+            if (isForceStop) {
+                "上次退出（$stamp）被系统强行停止：$detail（会导致开机自启动和后台闹钟被屏蔽）"
+            } else {
+                "上次退出（$stamp）：$detail"
+            }
+        )
+    }
+
+    fun forceStopWarning(): Pair<Long, String>? {
+        if (!prefs.getBoolean("lastExitWasForceStop", false)) return null
+        val timestamp = prefs.getLong("lastLoggedExitTimestamp", 0L)
+        if (timestamp <= 0L || timestamp == prefs.getLong("dismissedExitTimestamp", 0L)) return null
+        val description = prefs.getString("lastExitDescription", "").orEmpty()
+        val detail = description.ifBlank { "系统强行停止" }
+        return timestamp to "上次退出（${formatTime(timestamp)}）被系统强行停止：$detail"
+    }
+
+    fun dismissForceStopWarning(timestamp: Long) {
+        prefs.edit { putLong("dismissedExitTimestamp", timestamp) }
+    }
+
+    fun diagnosticSummary(): String {
+        val parts = mutableListOf<String>()
+        val bootAt = prefs.getLong("bootEventAt", 0L)
+        if (bootAt > 0L) {
+            val action = prefs.getString("bootEventAction", "").orEmpty().substringAfterLast('.')
+            val result = if (prefs.contains("bootStartResult")) {
+                if (prefs.getBoolean("bootStartResult", false)) "启动成功"
+                else "启动失败"
+            } else "未完成"
+            val bootErr = prefs.getString("bootStartError", null)?.let { "（$it）" }.orEmpty()
+            parts += "最近广播：${formatTime(bootAt)} $action → $result$bootErr"
+        } else {
+            parts += "最近广播：暂无记录"
+        }
+        val errAt = prefs.getLong("lastStartErrorAt", 0L)
+        val err = prefs.getString("lastStartError", null)
+        if (errAt > 0L && !err.isNullOrBlank()) {
+            parts += "最近启动错误：${formatTime(errAt)} $err"
+        }
+        val exitAt = prefs.getLong("lastLoggedExitTimestamp", 0L)
+        if (exitAt > 0L) {
+            val desc = prefs.getString("lastExitDescription", "").orEmpty()
+                .ifBlank { reasonLabel(prefs.getInt("lastExitReason", -1)) }
+            parts += "上次进程退出：${formatTime(exitAt)} $desc"
+        }
+        return parts.joinToString("\n")
+    }
+
+    private fun formatTime(millis: Long): String =
+        SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date(millis))
+
+    private fun reasonLabel(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "内存回收（LOW_MEMORY）"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "用户或系统请求停止"
+        ApplicationExitInfo.REASON_SIGNALED -> "进程信号终止"
+        ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE -> "应用崩溃"
+        ApplicationExitInfo.REASON_ANR -> "无响应（ANR）"
+        ApplicationExitInfo.REASON_PACKAGE_UPDATED -> "应用更新"
+        ApplicationExitInfo.REASON_OTHER -> "其他系统回收"
+        else -> "原因码 $reason"
+    }
+
+    fun logEvent(message: String) {
+        val stamp = formatTime(System.currentTimeMillis())
+        synchronized(EyeCareStore::class.java) {
+            val previous = prefs.getString("eventLog", "").orEmpty()
+                .lineSequence().filter { it.isNotBlank() }.take(99).toList()
+            val updated = (listOf("$stamp  $message") + previous).joinToString("\n")
+            prefs.edit { putString("eventLog", updated) }
+        }
+    }
+
+    fun eventLog(): String = prefs.getString("eventLog", "").orEmpty()
+
+    fun clearEventLog() {
+        prefs.edit { remove("eventLog") }
     }
 
     fun setEnabled(value: Boolean) {

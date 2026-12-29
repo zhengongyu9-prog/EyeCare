@@ -43,6 +43,7 @@ class ReminderActivity : ComponentActivity() {
             val rest = if (preview) null else store.rest(now)
             if (!preview && rest?.id != restId) {
                 // Another owner finished this rest. Never clear a newer session.
+                store.logEvent("休息页关闭（该次休息已在其他入口结束）")
                 ended = true
                 finish()
                 return
@@ -50,7 +51,7 @@ class ReminderActivity : ComponentActivity() {
             val remaining = if (preview) (previewEnd - now).coerceAtLeast(0L) else rest!!.remaining(now)
             val seconds = (remaining + 999L) / 1000L
             countdownView.text = "休息剩余 ${seconds / 60} 分 ${seconds % 60} 秒"
-            if (remaining == 0L) endRest() else handler.postDelayed(this, 1_000L)
+            if (remaining == 0L) endRest("倒计时结束") else handler.postDelayed(this, 1_000L)
         }
     }
 
@@ -58,6 +59,14 @@ class ReminderActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         store = EyeCareStore(this)
         preview = intent.getBooleanExtra(EXTRA_PREVIEW, false)
+        val entrySource = when {
+            preview -> "App 内预览按钮"
+            intent.action == ACTION_CONTINUE_REST -> "通知栏继续休息"
+            intent.getStringExtra(EXTRA_ENTRY) == "auto_reminder" -> "到点自动提醒"
+            intent.getStringExtra(EXTRA_ENTRY) == "notification_rest" -> "通知栏打开休息页"
+            else -> "其他入口"
+        }
+        store.logEvent(if (savedInstanceState == null) "进入休息页（$entrySource）" else "休息页重建（$entrySource）")
         if (preview) {
             previewEnd = savedInstanceState?.getLong("previewEnd") ?: (SystemClock.elapsedRealtime() + EyeCareStore.REST_MILLIS)
         } else {
@@ -65,6 +74,7 @@ class ReminderActivity : ComponentActivity() {
                 ?: if (intent.action == ACTION_CONTINUE_REST) store.startRestFromNotification()?.id
                 else intent.getStringExtra(EXTRA_REST_ID)
             if (restId == null || store.beginRest(restId!!) == null) {
+                store.logEvent("休息页未打开（休息任务无效或已结束）")
                 finish()
                 return
             }
@@ -109,7 +119,7 @@ class ReminderActivity : ComponentActivity() {
         exitButton = Button(this).apply {
             id = android.R.id.button1
             text = if (preview) "返回" else "紧急退出"
-            setOnClickListener { endRest() }
+            setOnClickListener { endRest("紧急退出按钮") }
         }
         box.addView(titleView)
         box.addView(messageView)
@@ -119,7 +129,13 @@ class ReminderActivity : ComponentActivity() {
         store.prefs.registerOnSharedPreferenceChangeListener(preferencesListener)
         if (preview) store.rest()?.let { adoptRest(it.id) }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() { if (preview) endRest() }
+            override fun handleOnBackPressed() {
+                if (preview) {
+                    endRest("返回键")
+                } else {
+                    store.logEvent("休息页按了返回键（真实休息不允许返回退出）")
+                }
+            }
         })
         handler.removeCallbacks(countdown)
         handler.post(countdown)
@@ -138,6 +154,7 @@ class ReminderActivity : ComponentActivity() {
         if (incomingId == null) return
         if (!preview && incomingId == restId && !ended) return
         if (store.beginRest(incomingId) == null) return
+        store.logEvent("休息页收到新的进入请求（通知栏或到点提醒）")
         setIntent(Intent(intent).setAction(null).putExtra(EXTRA_REST_ID, incomingId))
         adoptRest(incomingId)
     }
@@ -146,6 +163,7 @@ class ReminderActivity : ComponentActivity() {
         // A real overlay also replaces a preview underneath it. Completing the
         // shared rest then closes both surfaces without leaving a second timer.
         handler.removeCallbacks(countdown)
+        if (preview) store.logEvent("休息页从预览切换为真实休息提醒")
         preview = false
         restId = id
         ended = false
@@ -157,15 +175,19 @@ class ReminderActivity : ComponentActivity() {
         handler.post(countdown)
     }
 
-    private fun endRest() {
+    private fun endRest(reason: String) {
         if (ended) return
         ended = true
         handler.removeCallbacks(countdown)
         if (!preview) {
+            if (reason == "倒计时结束") store.logEvent("完成休息并退出（倒计时结束）")
+            else store.logEvent("退出休息页（$reason，提前退出）")
             restId?.let { id ->
                 store.finishRest(id)
                 EyeCareService.ensureRunning(this, id)
             }
+        } else {
+            store.logEvent("退出休息页预览（$reason）")
         }
         finish()
     }
@@ -202,5 +224,6 @@ class ReminderActivity : ComponentActivity() {
         const val ACTION_CONTINUE_REST = "com.gongyu.eyecare.CONTINUE_REST"
         const val EXTRA_REST_ID = "rest_id"
         const val EXTRA_PREVIEW = "preview"
+        const val EXTRA_ENTRY = "entry_source"
     }
 }
