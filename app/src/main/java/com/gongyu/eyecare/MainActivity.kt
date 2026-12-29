@@ -164,7 +164,7 @@ fun EyeCareScreen() {
                     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("检测到系统强行停止（自启动会被屏蔽）", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB3261E))
                         Text(warningText, fontSize = 13.sp, color = Color(0xFF5F2120))
-                        Text("一旦系统执行 FORCE STOP（例如 HyperOS 的 LockScreenClean），Android 会屏蔽开机广播和所有后台闹钟，直到手动重新打开。请在「设置 → 省电与电池 / 电池与性能 → 右上角设置 → 锁屏后清理内存」设为「从不」，并检查安全中心清理白名单。", fontSize = 13.sp, color = Color(0xFF5F2120))
+                        Text("即使已将「锁屏后清理内存」设为「从不」，HyperOS 在 1% 极低电量进入「超级省电」时仍会以 LockScreenClean 标签执行 FORCE STOP，且退出后不会自动解除。App 自身无法绕过该限制；建议在系统「自动任务」中添加「正在充电时 / 每天 07:00 → 开启应用：护眼提醒」来自动唤醒恢复。", fontSize = 13.sp, color = Color(0xFF5F2120))
                         TextButton(onClick = {
                             store.dismissForceStopWarning(exitAt)
                             forceStopWarning = null
@@ -278,7 +278,19 @@ fun EyeCareScreen() {
                 }) { Text("允许准时提醒") }
                 Text("用于在后台计时被系统暂停时，仍能按设定时间触发休息提醒。", color = Color.Gray)
             }
-            Text("小米手机请保留自启动、后台弹出界面权限，把省电策略设为无限制，并将「锁屏后清理内存」设为从不（HyperOS 的 LockScreenClean 会强停已加锁应用并屏蔽开机广播）。", color = Color.Gray)
+            Text("小米手机请保留自启动、后台弹出界面权限，并把省电策略设为无限制。若掉到 1% 触发超级省电导致强停，可配合系统「自动任务」在充电或定时唤醒本应用。", color = Color.Gray)
+            TextButton(onClick = {
+                try {
+                    context.startActivity(Intent().apply {
+                        component = ComponentName(
+                            "com.miui.securitycenter",
+                            "com.miui.autotask.activity.TaskManagerActivity"
+                        )
+                    })
+                } catch (_: RuntimeException) {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
+                }
+            }) { Text("打开小米自动任务（自动唤醒兜底）") }
             TextButton(onClick = {
                 try {
                     context.startActivity(Intent().apply {
