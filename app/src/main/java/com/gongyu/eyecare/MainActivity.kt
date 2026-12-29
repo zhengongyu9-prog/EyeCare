@@ -28,7 +28,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -110,9 +109,6 @@ fun EyeCareScreen() {
     var heartbeat by remember { mutableLongStateOf(prefs.getLong("serviceHeartbeat", 0L)) }
     var batteryUnrestricted by remember { mutableStateOf(false) }
     var restSeconds by remember { mutableLongStateOf(0L) }
-    var eventLog by remember { mutableStateOf(store.eventLog()) }
-    var forceStopWarning by remember { mutableStateOf(store.forceStopWarning()) }
-    var diagnosticSummary by remember { mutableStateOf(store.diagnosticSummary()) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         notificationsAllowed = NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
@@ -129,9 +125,6 @@ fun EyeCareScreen() {
             heartbeat = prefs.getLong("serviceHeartbeat", 0L)
             restSeconds = (store.rest()?.remaining(android.os.SystemClock.elapsedRealtime()) ?: 0L) / 1000L
             batteryUnrestricted = context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)
-            eventLog = store.eventLog()
-            forceStopWarning = store.forceStopWarning()
-            diagnosticSummary = store.diagnosticSummary()
             delay(1.seconds)
         }
     }
@@ -155,22 +148,6 @@ fun EyeCareScreen() {
                     store.logEvent("点击恢复后台计时")
                     EyeCareService.ensureRunning(context)
                 }) { Text("恢复后台计时") }
-            }
-            forceStopWarning?.let { (exitAt, warningText) ->
-                Card(
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(Color(0xFFFFF1EE))
-                ) {
-                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("检测到系统强行停止（自启动会被屏蔽）", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB3261E))
-                        Text(warningText, fontSize = 13.sp, color = Color(0xFF5F2120))
-                        Text("即使已将「锁屏后清理内存」设为「从不」，HyperOS 在 1% 极低电量进入「超级省电」时仍会以 LockScreenClean 标签执行 FORCE STOP，且退出后不会自动解除。App 自身无法绕过该限制；建议在系统「自动任务」中添加「正在充电时 / 每天 07:00 → 开启应用：护眼提醒」来自动唤醒恢复。", fontSize = 13.sp, color = Color(0xFF5F2120))
-                        TextButton(onClick = {
-                            store.dismissForceStopWarning(exitAt)
-                            forceStopWarning = null
-                        }) { Text("知道了") }
-                    }
-                }
             }
             Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(Color.White)) {
                 Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -229,17 +206,6 @@ fun EyeCareScreen() {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("工作原理", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     Text("仅在亮屏且解锁时计时。息屏不足 3 分钟保留累计时间，满 3 分钟才清零；修改提醒时间保留已用时间。通知栏主动休息时保留累计时间，提前退出后接着计时，完成 15 分钟休息后才清零。", color = Color.Gray)
-                }
-            }
-            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(Color.White)) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("操作日志", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { store.clearEventLog(); eventLog = "" }) { Text("清空") }
-                    }
-                    Text(diagnosticSummary, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF1F4E79))
-                    Text("记录主界面和休息页的进入/退出方式，以及开关、暂停等操作，最多保留 100 条。", color = Color.Gray)
-                    Text(eventLog.ifBlank { "暂无记录" }, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = Color(0xFF333333))
                 }
             }
             Button(onClick = {
